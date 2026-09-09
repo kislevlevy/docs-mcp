@@ -7,6 +7,9 @@ import unicodedata
 
 _SPACE_RE = re.compile(r"[ \t\f\v]+")
 _SLUG_RE = re.compile(r"[^\w\-]+", re.UNICODE)
+# Keep tab/newline. Drop other C0 controls (and DEL). PDF Symbol-font cmap
+# glitches occasionally emit a lone NUL; that must not poison generated Markdown.
+_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
 # A conservative subset of the Adobe Symbol encoding. It is applied only when
 # the originating font explicitly identifies itself as Symbol; ordinary Latin
@@ -26,7 +29,9 @@ _SYMBOL_ASCII = str.maketrans(
 
 
 def normalize_text(text: str, *, preserve_layout: bool = False) -> str:
-    text = unicodedata.normalize("NFC", text.replace("\r\n", "\n").replace("\r", "\n"))
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    text = _CONTROL_RE.sub("", text)
+    text = unicodedata.normalize("NFC", text)
     if preserve_layout:
         return "\n".join(line.rstrip() for line in text.splitlines()).strip()
     lines = [_SPACE_RE.sub(" ", line).strip() for line in text.splitlines()]

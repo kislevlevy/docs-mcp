@@ -119,11 +119,25 @@ def index_file(
     return len(chunks)
 
 
+# UTF-16 and real binaries are dense with NUL. A Symbol-font PDF glitch is one
+# stray byte in an otherwise valid UTF-8 document; strip those and keep going.
+_MAX_NUL_RATIO = 0.01
+
+
+def inspect_text_payload(raw: bytes) -> str:
+    """Decode bytes the same way indexing does, or raise the same error."""
+    if raw:
+        nuls = raw.count(b"\x00")
+        if nuls:
+            if nuls / len(raw) >= _MAX_NUL_RATIO:
+                raise ValueError("binary content in a text document")
+            raw = raw.replace(b"\x00", b"")
+    return raw.decode("utf-8")
+
+
 def _prepare_document(document: IndexDocument) -> tuple[str, bytes, str | None, list]:
     raw = document.filesystem_path.read_bytes()
-    if b"\x00" in raw:
-        raise ValueError("binary content in a text document")
-    text = raw.decode("utf-8")
+    text = inspect_text_payload(raw)
     if document.section_id is None:
         title, chunks = split_document(text, document.filesystem_path.suffix)
         title = title or document.title

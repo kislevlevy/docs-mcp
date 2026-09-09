@@ -111,6 +111,13 @@ def parse_pdf(path: Path, limits: ResourceLimits) -> ParsedDocument:
         except Exception as exc:
             warnings.append(DocumentWarning("page_extract_failed", f"page {page_number}: {exc}"))
             continue
+        if "\x00" in extracted:
+            warnings.append(
+                DocumentWarning(
+                    "control_characters_stripped",
+                    f"page {page_number} contained NUL bytes",
+                )
+            )
         normalized = normalize_text(extracted, preserve_layout=True)
         method = "native"
         if not _usable_native(normalized):
