@@ -31,11 +31,59 @@ _KNOWN_SOURCE_FIELDS = {
     "directory",
     "path",
     "description",
+    "units",
 }
 
 
 class SourceConfigError(ValueError):
     """A user-actionable configuration error which must happen before mutation."""
+
+
+@dataclass(frozen=True, slots=True)
+class UnitRange:
+    path: str
+    unit: int
+    first: int = 1
+    last: int = 2147483647
+
+    def contains(self, first: int | None, last: int | None) -> bool:
+        if first is None or last is None:
+            return self.first == 1 and self.last == 2147483647
+        return self.first <= first <= last <= self.last
+
+
+def _unit_ranges(raw: Any, entry: int, path: Path) -> tuple[UnitRange, ...]:
+    rules = []
+    if not isinstance(raw, list):
+        raise _error(f"source entry {entry}: units must be a list", path)
+    for item in raw:
+        if not isinstance(item, dict) or set(item) - {"path", "unit", "first", "last"}:
+            raise _error(f"source entry {entry}: invalid unit mapping", path)
+        origin = item.get("path")
+        numbers = [item.get("unit"), item.get("first", 1), item.get("last", 2147483647)]
+        if (
+            not isinstance(origin, str)
+            or not origin
+            or any(type(n) is not int or not 1 <= n <= 2147483647 for n in numbers)
+        ):
+            raise _error(
+                f"source entry {entry}: expected origin path and positive unit/page numbers",
+                path,
+            )
+        if Path(origin).is_absolute() or ".." in Path(origin).parts or "\\" in origin:
+            raise _error(
+                f"source entry {entry}: expected a source-relative unit path", path
+            )
+        rule = UnitRange(origin, *numbers)
+        if rule.first > rule.last or any(
+            r.path == origin and r.last >= rule.first and r.first <= rule.last
+            for r in rules
+        ):
+            raise _error(
+                f"source entry {entry}: reversed or overlapping unit ranges", path
+            )
+        rules.append(rule)
+    return tuple(rules)
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,6 +94,7 @@ class SourceSpec:
     ref: str | None = None
     directory: str | None = None
     description: str | None = None
+    units: tuple[UnitRange, ...] = ()
 
     @property
     def acquisition_key(self) -> tuple[str, str, str | None, str | None]:
@@ -59,6 +108,7 @@ class SourceSpec:
             "ref": self.ref,
             "directory": self.directory,
             "description": self.description,
+            "units": [(r.path, r.unit, r.first, r.last) for r in self.units],
         }
 
 
@@ -123,6 +173,7 @@ def _source(raw: Any, entry: int, path: Path) -> SourceSpec:
     if description is not None and not isinstance(description, str):
         raise _error(f"source entry {entry}: description must be a string", path)
 
+    units = _unit_ranges(raw.get("units", []), entry, path)
     if kind == "git":
         url = raw.get("url")
         if not isinstance(url, str) or not url.strip():
@@ -146,6 +197,7 @@ def _source(raw: Any, entry: int, path: Path) -> SourceSpec:
             ref.strip() if ref else None,
             _relative_git_directory(raw.get("directory"), entry, path),
             description,
+            units,
         )
 
     local_path = raw.get("path")
@@ -161,7 +213,7 @@ def _source(raw: Any, entry: int, path: Path) -> SourceSpec:
         raise _error(
             f"source entry {entry}: local path is not a directory: {origin}", path
         )
-    return SourceSpec(name, kind, str(origin), None, None, description)
+    return SourceSpec(name, kind, str(origin), None, None, description, units)
 
 
 def load(path: Path | None = None, *, required: bool = True) -> SourceConfig | None:
@@ -228,5 +280,7 @@ def source_hash(spec: SourceSpec) -> str:
 
 
 def acquisition_hash(spec: SourceSpec) -> str:
-    payload = json.dumps(spec.acquisition_key, separators=(",", ":")).encode()
+    payload = json.dumps(
+        (spec.acquisition_key, spec.canonical()["units"]), separators=(",", ":")
+    ).encode()
     return hashlib.sha256(payload).hexdigest()

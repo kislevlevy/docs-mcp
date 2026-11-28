@@ -204,3 +204,200 @@ def test_index_snapshot_uses_generated_logical_paths_and_provenance(tmp_path, mo
     assert generated[0]["section_id"] and generated[0]["page_start"] is None
     assert not any(row["rel_path"] == "manual.docx" for row in rows)
     db.close()
+
+
+def test_course_search_and_navigation(tmp_path, monkeypatch):
+    """Exercise the public tools using the page-126 extraction pattern."""
+    import asyncio
+    from docs_mcp import server
+    from docs_mcp.chunk import Chunk
+    from docs_mcp.parsers.pdf import _kind
+    from docs_mcp.sources import UnitRange
+
+    assert _kind("הנוסחה שבמשפט2.6נקראת נוסחת האינטגרציה בחלקים")[0] == "paragraph"
+    assert _kind("משפט 2.6 אינטגרציה בחלקים")[0] == "heading"
+    db = store.connect(tmp_path / "test.db")
+    store.create_schema(db, 2)
+    sid = store.upsert_source(
+        db,
+        name="course",
+        kind="local",
+        origin=".",
+        ref=None,
+        directory=None,
+        description=None,
+        desired_config_hash="x",
+        acquisition_hash="x",
+    )
+    monkeypatch.setattr(server, "db", lambda: db)
+    monkeypatch.setattr(
+        store.embed, "embed_query", lambda _: np.zeros(2, dtype=np.float32)
+    )
+    book = "books/example.pdf"
+    rules = [UnitRange(book, 2, 100, 130), UnitRange(book, 4, 131, 150)]
+
+    def section(page, block, body):
+        section_id = f"p{page:04d}-b{block:04d}"
+        fid = store.upsert_file(
+            db,
+            source="course",
+            source_id=sid,
+            rel_path=f"{book}/{section_id}.md",
+            origin_path=book,
+            section_id=section_id,
+            page_start=page,
+            page_end=page,
+            sha256="x",
+            size=len(body),
+            title="Example",
+            chunks=[Chunk(0, "", body, page, page)],
+            vectors=[np.zeros(2, dtype=np.float32)],
+            unit_ranges=rules,
+        )
+        return db.execute("SELECT id FROM chunks WHERE file_id=?", (fid,)).fetchone()[0]
+
+    # Publish in reverse reading order to catch reliance on row IDs.
+    mention = section(126, 16, "נדגים את השיטה כעת")
+    statement = section(
+        126,
+        12,
+        "אינטגרציה בחלקים אם הנגזרות רציפות. הנוסחה שבמשפט2.6נקראת נוסחת האינטגרציה בחלקים",
+    )
+    unrelated = section(135, 1, "6 2 6 2 6 אינטגרציה בחלקים")
+
+    results = asyncio.run(
+        server.search_docs("משפט 2.6 אינטגרציה בחלקים", "course", units=[1, 2])
+    )
+    assert results.hits[0].chunk_id == statement
+    assert unrelated not in [hit.chunk_id for hit in results.hits]
+    assert asyncio.run(server.list_sources()).sources[0].units == [2, 4]
+    assert [
+        p.chunk_id
+        for p in asyncio.run(server.fetch_chunk("course", mention, 1)).passages
+    ] == [statement, mention, unrelated]
+    origin = asyncio.run(server.fetch_doc("course", book))
+    assert (
+        origin.section_id is None
+        and origin.page_start == 126
+        and origin.page_end == 135
+    )
+    assert origin.text.index("רציפות") < origin.text.index("נדגים")
+    assert store.path_unit("lectures/מפגש 1 - יחידה 2 - אינטגרלים.txt") == 2
+    assert store.path_unit("lectures/יחידה 2-4.txt") is None
+
+    db.close()
+
+
+def test_pdf_theorem_via_mcp(tmp_path, monkeypatch):
+    import asyncio
+    import base64
+    import shutil
+    from dataclasses import replace
+    from mcp.client import Client
+    from pypdf import PageObject, PdfWriter
+    from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+    from docs_mcp import indexer, server
+
+    root = tmp_path / "snapshot"
+    root.mkdir()
+    book = root / "book.pdf"
+    writer = PdfWriter()
+    page = writer.add_blank_page(width=180, height=200)
+    font = DictionaryObject({NameObject("/Type"): NameObject("/Font"),
+                             NameObject("/Subtype"): NameObject("/Type1"),
+                             NameObject("/BaseFont"): NameObject("/Helvetica")})
+    page[NameObject("/Resources")] = DictionaryObject({
+        NameObject("/Font"): DictionaryObject({NameObject("/F1"): font})
+    })
+    content = DecodedStreamObject()
+    content.set_data(b"BT /F1 12 Tf 10 100 Td (Original page) Tj ET")
+    page[NameObject("/Contents")] = writer._add_object(content)
+    writer.write(book)
+    # Model the native text layer of the regression page. The PDF bytes go
+    # through normal source publication and the actual Poppler renderer.
+    native = (
+        "שיטת האינטגרציה מבוססת על כלל המכפלה.\n\n"
+        ")אינטגרציה בחלקים\n\nאם הנגזרות רציפות בקטע מתקיימת הנוסחה\n\n"
+        "uv uv vu′′= −∫∫\n\n"
+        "הנוסחה שבמשפט2.6נקראתנוסחת האינטגרציה בחלקים"
+    )
+    monkeypatch.setattr(PageObject, "extract_text", lambda *_: native)
+    (root / "Unit 4.txt").write_text("2 6 2 6 אינטגרציה בחלקים " * 5)
+    monkeypatch.setattr(
+        indexer,
+        "settings",
+        replace(indexer.settings, materialized_dir=tmp_path / "out"),
+    )
+    monkeypatch.setattr(
+        indexer.embed,
+        "embed_passages",
+        lambda texts: [np.zeros(2, dtype=np.float32) for _ in texts],
+    )
+    monkeypatch.setattr(
+        store.embed, "embed_query", lambda _: np.zeros(2, dtype=np.float32)
+    )
+    db = store.connect(tmp_path / "index.db")
+    store.create_schema(db, 2)
+    sid = store.upsert_source(
+        db,
+        name="course",
+        kind="local",
+        origin=str(root),
+        ref=None,
+        directory=None,
+        description=None,
+        desired_config_hash="x",
+        acquisition_hash="x",
+    )
+    spec = SourceSpec("course", "local", str(root))
+
+    def publish():
+        result = index_snapshot(db, spec, root, source_id=sid, quiet=True)
+        assert result.failed == 0, result.error
+        db.commit()
+        return result
+
+    publish()
+    monkeypatch.setattr(server, "db", lambda: db)
+
+    async def inspect():
+        async with Client(server.mcp) as client:
+            for query in (
+                "משפט 2.6 אינטגרציה בחלקים",
+                "מהי הנוסחה לאינטגרציה בחלקים ומה התנאים שלה?",
+            ):
+                result = await client.call_tool(
+                    "search_docs", {"source": "course", "query": query}
+                )
+                assert not result.is_error
+                first = result.structured_content["hits"][0]
+                assert "הנגזרות רציפות" in first["text"]
+            arguments = {
+                "source": "course",
+                "origin_path": first["origin_path"],
+                "page": first["page_start"],
+            }
+            if shutil.which("pdftoppm"):
+                result = await client.call_tool("fetch_page", arguments)
+                assert not result.is_error
+                image = result.content[0]
+                assert image.mime_type == "image/png" and base64.b64decode(
+                    image.data
+                ).startswith(b"\x89PNG")
+            if shutil.which("pdftotext"):
+                result = await client.call_tool("fetch_page", arguments | {"format": "text"})
+                assert not result.is_error and result.content[0].text == "Original page"
+            for invalid in ({"source": "other"}, {"page": 2}):
+                assert (
+                    await client.call_tool("fetch_page", arguments | invalid)
+                ).is_error
+
+    asyncio.run(inspect())
+    previous = db.execute("SELECT sha256 FROM pdf_originals").fetchone()[0]
+    book.write_bytes(b"broken replacement")
+    assert publish().materialization_failed == 1
+    assert db.execute("SELECT sha256 FROM pdf_originals").fetchone()[0] == previous
+    book.unlink()
+    publish()
+    assert db.execute("SELECT count(*) FROM pdf_originals").fetchone()[0] == 0
+    db.close()

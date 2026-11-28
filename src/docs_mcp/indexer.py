@@ -160,11 +160,14 @@ def _prepare_document(document: IndexDocument) -> tuple[str, bytes, str | None, 
         "origin_path": document.origin_path,
         "origin_media_type": document.origin_media_type,
         "section_id": document.section_id,
+        "section_order": document.metadata.get("section_order"),
         "page_start": document.page_start,
         "page_end": document.page_end,
         "heading_path": document.metadata.get("heading_path", []),
         "search_aliases": document.metadata.get("search_aliases", []),
-        "materialization_fingerprint": document.metadata.get("materialization_fingerprint"),
+        "materialization_fingerprint": document.metadata.get(
+            "materialization_fingerprint"
+        ),
     }
     digest = hashlib.sha256()
     digest.update(raw)
@@ -184,7 +187,12 @@ def index_snapshot(
 ) -> Stats:
     """Prepare all changed files first, then publish one source in one transaction."""
     stats = Stats()
-    _, stats.skipped = walk_supported(root, spec.type)
+    supported, stats.skipped = walk_supported(root, spec.type)
+    originals = {
+        p.relative_to(root).as_posix(): p
+        for p in supported
+        if p.suffix.lower() == ".pdf"
+    }
     if spec.type == "local":
         materialization = materialize_source(
             spec.name,
@@ -215,6 +223,9 @@ def index_snapshot(
             rel_path = document.logical_path
             seen.add(rel_path)
             sha, raw, title, chunks = _prepare_document(document)
+            rules = [r for r in spec.units if r.path == document.origin_path]
+            if rules:
+                sha = hashlib.sha256((sha + repr(rules)).encode()).hexdigest()
             previous = known.get(rel_path)
             if previous and previous["sha256"] == sha and not force:
                 stats.unchanged += 1
@@ -255,6 +266,36 @@ def index_snapshot(
         return stats
 
     try:
+        # Publish one verified original alongside all of its sections, in the
+        # same transaction. A failed replacement keeps the last good original.
+        pdfs = {
+            doc.origin_path: doc.metadata
+            for doc in documents
+            if doc.origin_media_type == "application/pdf"
+        }
+        stored = {
+            r["origin_path"]: r["sha256"]
+            for r in db.execute(
+                "SELECT origin_path,sha256 FROM pdf_originals WHERE source_id=?",
+                (source_id,),
+            )
+        }
+        for origin in stored.keys() - pdfs.keys():
+            db.execute(
+                "DELETE FROM pdf_originals WHERE source_id=? AND origin_path=?",
+                (source_id, origin),
+            )
+        for origin, metadata in pdfs.items():
+            digest = metadata["origin_sha256"]
+            if stored.get(origin) == digest:
+                continue
+            data = originals[origin].read_bytes()
+            if hashlib.sha256(data).hexdigest() != digest:
+                raise ValueError(f"original PDF differs from materialization: {origin}")
+            db.execute(
+                "INSERT OR REPLACE INTO pdf_originals VALUES(?,?,?,?,?)",
+                (source_id, origin, digest, metadata["page_count"], data),
+            )
         candidates.seek(0)
         while True:
             try:
@@ -276,13 +317,17 @@ def index_snapshot(
                 origin_path=document.origin_path,
                 origin_media_type=document.origin_media_type,
                 section_id=document.section_id,
+                section_order=document.metadata.get("section_order", 0),
                 page_start=document.page_start,
                 page_end=document.page_end,
                 page_labels=document.metadata.get("page_labels", []),
                 extraction_methods=document.metadata.get("extraction_methods", []),
                 warnings=document.metadata.get("warnings", []),
-                materialization_fingerprint=document.metadata.get("materialization_fingerprint"),
+                materialization_fingerprint=document.metadata.get(
+                    "materialization_fingerprint"
+                ),
                 content_kinds=document.metadata.get("content_kinds", []),
+                unit_ranges=[r for r in spec.units if r.path == document.origin_path],
                 search_aliases=document.metadata.get("search_aliases", []),
             )
             stats.changed += int(previous is not None)

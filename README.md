@@ -82,12 +82,31 @@ With a token: put `AUTH_TOKEN=…` in `.env`, restart, then add
 
 | tool           | does                                                  |
 | -------------- | ----------------------------------------------------- |
-| `list_sources` | which doc sets exist, file/chunk counts, last indexed |
-| `search_docs`  | hybrid search — required singular `source`, `query`, `limit` |
-| `fetch_chunk`  | a source-scoped hit plus its neighbouring passages          |
-| `fetch_doc`    | a whole page, paginated                               |
+| `list_sources` | Available sources, indexed counts, and known course units |
+| `search_docs` | Hybrid passage search within a source, with optional `limit` and `units` |
+| `fetch_chunk` | A hit and up to five passages on either side in original reading order |
+| `fetch_doc` | Paginated indexed text for a hit's `path` or its complete `origin_path` |
+| `fetch_page` | Original PDF page as a PNG image (default) or native text (`format="text"`) using `source`, `origin_path`, and a 1-based physical `page` |
 
-Also exposed as resources: `docs://<source>/<path>`.
+Indexed sections are also available at `docs://<source>/<path>`.
+
+For course searches, `units=[1, 2]` includes only passages fully assigned to either
+unit. Standalone labels in paths such as `Unit 2/lecture.txt` and
+`מפגש 1 - יחידה 2 - אינטגרלים.txt` supply a unit automatically. For books spanning
+units, add verified physical page ranges to the corresponding `[[source]]` entry
+in `sources.toml`. Explicit mappings take precedence over filename labels. For example:
+
+```toml
+units = [
+  { path = "books/example.pdf", unit = 1, first = 5, last = 80 },
+  { path = "books/example.pdf", unit = 2, first = 81, last = 150 },
+]
+```
+
+The index keeps one copy of each materialized source PDF. The server renders the
+requested page with Poppler, which is included in the Docker image. Allow space
+for these originals and the candidate index during an atomic rebuild. Upgrading
+from the previous index requires a full sync with the new image.
 
 ## Settings
 

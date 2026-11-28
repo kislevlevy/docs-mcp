@@ -245,7 +245,14 @@ def materialized_documents(source: str, materialized_source_root: Path) -> list[
             if cursor.is_symlink():
                 raise ValueError("symlinks are not allowed in materialized output")
         manifest = load_manifest(directory, expected_source=source)
-        for entry in manifest.documents:
+        ordered = sorted(
+            manifest.documents,
+            key=lambda entry: (
+                entry.block_start.page or entry.block_start.document_index or 0,
+                entry.block_start.index,
+            ),
+        )
+        for position, entry in enumerate(ordered):
             logical_path = f"{manifest.origin_path}/{entry.path}"
             documents.append(
                 IndexDocument(
@@ -259,6 +266,9 @@ def materialized_documents(source: str, materialized_source_root: Path) -> list[
                     page_start=entry.page_start,
                     page_end=entry.page_end,
                     metadata={
+                        "section_order": position,
+                        "origin_sha256": manifest.origin_sha256,
+                        "page_count": manifest.page_count,
                         "page_labels": entry.page_labels,
                         "extraction_methods": entry.extraction_methods,
                         "warnings": entry.warnings,

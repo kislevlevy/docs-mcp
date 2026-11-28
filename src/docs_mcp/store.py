@@ -19,6 +19,7 @@ import numpy as np
 import sqlite_vec
 
 from . import embed
+from .sources import UnitRange
 from .config import DOC_EXTENSIONS, RICH_DOCUMENT_EXTENSIONS, settings
 from .document import (
     MANIFEST_VERSION,
@@ -28,7 +29,7 @@ from .document import (
     SEGMENTATION_VERSION,
 )
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 PIPELINE_VERSION = 2
 
 
@@ -62,6 +63,7 @@ class Hit:
     title: str
     text: str
     score: float
+    unit: int | None = None
     origin_path: str | None = None
     origin_media_type: str | None = None
     section_id: str | None = None
@@ -150,6 +152,7 @@ def create_schema(db: sqlite3.Connection, dim: int) -> None:
             origin_path                     TEXT NOT NULL,
             origin_media_type               TEXT NOT NULL,
             section_id                      TEXT,
+            section_order                   INTEGER NOT NULL DEFAULT 0,
             page_start                      INTEGER,
             page_end                        INTEGER,
             page_labels_json                TEXT NOT NULL DEFAULT '[]',
@@ -159,10 +162,21 @@ def create_schema(db: sqlite3.Connection, dim: int) -> None:
             UNIQUE(source_id, rel_path)
         );
 
+        CREATE INDEX IF NOT EXISTS files_origin_order ON files(source, origin_path, section_order, section_id);
+        CREATE TABLE IF NOT EXISTS pdf_originals (
+            source_id INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+            origin_path TEXT NOT NULL,
+            sha256 TEXT NOT NULL,
+            page_count INTEGER NOT NULL,
+            data BLOB NOT NULL,
+            PRIMARY KEY(source_id, origin_path)
+        );
+
         CREATE TABLE IF NOT EXISTS chunks (
             id           INTEGER PRIMARY KEY,
             file_id      INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
             ord          INTEGER NOT NULL,
+            unit         INTEGER,
             heading_path TEXT NOT NULL DEFAULT '',
             text         TEXT NOT NULL,
             page_start   INTEGER,
@@ -170,6 +184,7 @@ def create_schema(db: sqlite3.Connection, dim: int) -> None:
             provenance_json TEXT NOT NULL DEFAULT '[]',
             content_kinds_json TEXT NOT NULL DEFAULT '[]'
         );
+        CREATE INDEX IF NOT EXISTS chunks_unit ON chunks(unit, file_id);
         CREATE INDEX IF NOT EXISTS chunks_file_ord ON chunks(file_id, ord);
 
         CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
@@ -393,6 +408,21 @@ def delete_file(db: sqlite3.Connection, file_id: int) -> None:
     db.execute("DELETE FROM files WHERE id = ?", (file_id,))
 
 
+def path_unit(path: str) -> int | None:
+    # Only standalone filename/directory labels establish scope. A multi-unit
+    # title or an incidental reference in the body is ambiguous.
+    matches = list(
+        re.finditer(r"(?:^|[/ _–-])(?:unit|יחידה)\s+([0-9]{1,9})", path, re.I)
+    )
+    if len(matches) != 1:
+        return None
+    match = matches[0]
+    suffix = path[match.end() :]
+    if re.match(r"(?:$|/|\.[a-z]+$|\s*[-–]\s+[^0-9\s])", suffix, re.I):
+        return int(match[1]) or None
+    return None
+
+
 def upsert_file(
     db: sqlite3.Connection,
     *,
@@ -407,6 +437,7 @@ def upsert_file(
     origin_path: str | None = None,
     origin_media_type: str = "text/plain",
     section_id: str | None = None,
+    section_order: int = 0,
     page_start: int | None = None,
     page_end: int | None = None,
     page_labels: Sequence[str] = (),
@@ -415,6 +446,7 @@ def upsert_file(
     materialization_fingerprint: str | None = None,
     content_kinds: Sequence[str] = (),
     search_aliases: Sequence[str] = (),
+    unit_ranges: Sequence[UnitRange] = (),
 ) -> int:
     has_source_token = _fts_has_source_token(db)
     if has_source_token:
@@ -439,10 +471,10 @@ def upsert_file(
         cursor = db.execute(
             """INSERT INTO files(
                 source, source_id, rel_path, sha256, title, bytes, indexed_at,
-                origin_path, origin_media_type, section_id, page_start, page_end,
+                origin_path, origin_media_type, section_id, section_order, page_start, page_end,
                 page_labels_json, extraction_methods_json, warnings_json,
                 materialization_fingerprint
-            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 source,
                 source_id,
@@ -454,10 +486,15 @@ def upsert_file(
                 origin_path or rel_path,
                 origin_media_type,
                 section_id,
+                section_order,
                 page_start,
                 page_end,
-                json.dumps(list(page_labels), ensure_ascii=False, separators=(",", ":")),
-                json.dumps(list(extraction_methods), ensure_ascii=False, separators=(",", ":")),
+                json.dumps(
+                    list(page_labels), ensure_ascii=False, separators=(",", ":")
+                ),
+                json.dumps(
+                    list(extraction_methods), ensure_ascii=False, separators=(",", ":")
+                ),
                 json.dumps(list(warnings), ensure_ascii=False, separators=(",", ":")),
                 materialization_fingerprint,
             ),
@@ -477,23 +514,52 @@ def upsert_file(
     file_id = int(cursor.lastrowid)
 
     chunk_columns = {column["name"] for column in db.execute("PRAGMA table_info(chunks)")}
+    default_unit = None if unit_ranges else path_unit(origin_path or rel_path)
+    statement_refs = (
+        set(reference_tokens(title or ""))
+        if _REFERENCE_RE.match(title or "")
+        else set()
+    )
+    if section_id and title:
+        # A theorem title may have lost its number while a naming sentence
+        # below it preserves both the number and the same title.
+        name = title.strip("() .")
+        if len(name.split()) >= 2 and not reference_tokens(name):
+            for chunk in chunks:
+                for line in chunk.text.splitlines():
+                    if name in line and "נקרא" in line:
+                        statement_refs.update(reference_tokens(line))
     for chunk, vector in zip(chunks, vectors, strict=True):
         if "provenance_json" in chunk_columns:
+            first = getattr(chunk, "page_start", None)
+            last = getattr(chunk, "page_end", None)
+            unit = next(
+                (r.unit for r in unit_ranges if r.contains(first, last)), default_unit
+            )
             chunk_id = int(
                 db.execute(
                     """INSERT INTO chunks(
-                        file_id, ord, heading_path, text, page_start, page_end,
+                        file_id, ord, unit, heading_path, text, page_start, page_end,
                         provenance_json, content_kinds_json
-                    ) VALUES(?,?,?,?,?,?,?,?)""",
+                    ) VALUES(?,?,?,?,?,?,?,?,?)""",
                     (
                         file_id,
                         chunk.ord,
+                        unit,
                         chunk.heading_path,
                         chunk.text,
                         getattr(chunk, "page_start", None),
                         getattr(chunk, "page_end", None),
-                        json.dumps(list(getattr(chunk, "provenance", ())), ensure_ascii=False, separators=(",", ":")),
-                        json.dumps(list(getattr(chunk, "content_kinds", content_kinds)), ensure_ascii=False, separators=(",", ":")),
+                        json.dumps(
+                            list(getattr(chunk, "provenance", ())),
+                            ensure_ascii=False,
+                            separators=(",", ":"),
+                        ),
+                        json.dumps(
+                            list(getattr(chunk, "content_kinds", content_kinds)),
+                            ensure_ascii=False,
+                            separators=(",", ":"),
+                        ),
                     ),
                 ).lastrowid
             )
@@ -505,6 +571,14 @@ def upsert_file(
                 ).lastrowid
             )
         lexical_text = chunk.text
+        # Preserve rendered text while making glued Hebrew references searchable.
+        refs = reference_tokens(lexical_text)
+        if refs:
+            lexical_text += " " + " ".join(refs)
+        if chunk.ord == 0 and statement_refs:
+            lexical_text += " " + " ".join(
+                "decl" + ref for ref in sorted(statement_refs)
+            )
         if search_aliases:
             lexical_text += "\n" + "\n".join(search_aliases)
         if has_source_token:
@@ -535,6 +609,18 @@ _TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
 _IDENT_RE = re.compile(r"[0-9A-Za-z]+(?:[_\-.:][0-9A-Za-z]+)+")
 
 
+_REFERENCE_RE = re.compile(
+    r"(משפט|הגדרה|דוגמה|theorem|definition)\s*(\d+(?:\.\d+)+)", re.I
+)
+
+
+def reference_tokens(text: str) -> list[str]:
+    return [
+        kind.lower() + number.replace(".", "x")
+        for kind, number in _REFERENCE_RE.findall(text)
+    ]
+
+
 def phrase_query(query: str) -> str | None:
     """FTS5 phrase clauses for identifier-like words in the query.
 
@@ -542,12 +628,33 @@ def phrase_query(query: str) -> str | None:
     drowns the real hit in documents that merely say "late". Searching the adjacent
     pair as a phrase pins the exact identifier instead.
     """
+    refs = reference_tokens(query)
+    if refs:
+        return " OR ".join(f'("decl{ref}" OR "{ref}")' for ref in refs)
     phrases = []
     for identifier in _IDENT_RE.findall(query):
         tokens = _TOKEN_RE.findall(identifier.lower())
         if len(tokens) >= 2:
             phrases.append('"' + " ".join(tokens) + '"')
     return " OR ".join(dict.fromkeys(phrases)) or None
+
+
+def hebrew_heading_query(query: str) -> str | None:
+    # Paired words constrain prefix expansion to an actual heading phrase.
+    # For example, לאינטגרציה בחלקים should find the heading אינטגרציה בחלקים.
+    words = _TOKEN_RE.findall(query)
+    pairs = []
+    for left, right in zip(words[:64], words[1:65]):
+        if not re.fullmatch(r"[א-ת]{3,}", left) or not re.fullmatch(
+            r"[א-ת]{3,}", right
+        ):
+            continue
+        pairs.append(f'"{left} {right}"')
+        if len(left) >= 5 and left[0] in "בלכמהו":
+            pairs.append(f'"{left[1:]} {right}"')
+    return (
+        "heading_path : (" + " OR ".join(dict.fromkeys(pairs)) + ")" if pairs else None
+    )
 
 
 def fts_query(query: str) -> str | None:
@@ -564,13 +671,21 @@ def fts_query(query: str) -> str | None:
 
 
 def _lexical(
-    db: sqlite3.Connection, query: str, sources: Sequence[str] | None, k: int
+    db: sqlite3.Connection,
+    query: str,
+    sources: Sequence[str] | None,
+    k: int,
+    units: Sequence[int] = (),
 ) -> list[int]:
-    return _match(db, fts_query(query), sources, k)
+    return _match(db, fts_query(query), sources, k, units)
 
 
 def _match(
-    db: sqlite3.Connection, match: str | None, sources: Sequence[str] | None, k: int
+    db: sqlite3.Connection,
+    match: str | None,
+    sources: Sequence[str] | None,
+    k: int,
+    units: Sequence[int] = (),
 ) -> list[int]:
     if match is None:
         return []
@@ -594,6 +709,9 @@ def _match(
     if sources:
         sql += f" AND fl.source IN ({','.join('?' * len(sources))})"
         params += list(sources)
+    if units:
+        sql += f" AND c.unit IN ({','.join('?' * len(units))})"
+        params.extend(units)
     if _fts_has_source_token(db):
         sql += " ORDER BY bm25(chunks_fts, 0.0, 0.0, 1.0, 0.6) LIMIT ?"
     else:
@@ -603,7 +721,11 @@ def _match(
 
 
 def _dense(
-    db: sqlite3.Connection, query: str, sources: Sequence[str] | None, k: int
+    db: sqlite3.Connection,
+    query: str,
+    sources: Sequence[str] | None,
+    k: int,
+    units: Sequence[int] = (),
 ) -> list[int]:
     vector = embed.embed_query(query).tobytes()
     # sqlite-vec constrains a partition key with `=`, so multiple sources are
@@ -611,7 +733,18 @@ def _dense(
     partitions: list[str | None] = list(sources) if sources else [None]
     scored: list[tuple[float, int]] = []
     for source in partitions:
-        if source is None:
+        if units:
+            sql = f"""SELECT c.id AS chunk_id, vec_distance_L2(v.embedding, ?) AS distance
+                FROM chunks c JOIN files f ON f.id=c.file_id
+                JOIN chunks_vec v ON v.chunk_id=c.id
+                WHERE c.unit IN ({','.join('?' * len(units))})"""
+            params = [vector, *units]
+            if source is not None:
+                sql += " AND f.source=?"
+                params.append(source)
+            sql += " ORDER BY distance, c.id LIMIT ?"
+            params.append(k)
+        elif source is None:
             sql = "SELECT chunk_id, distance FROM chunks_vec WHERE embedding MATCH ? AND k = ?"
             params: list = [vector, k]
         else:
@@ -645,9 +778,10 @@ def _load(db: sqlite3.Connection, chunk_ids: Sequence[int]) -> dict[int, sqlite3
     if not chunk_ids:
         return {}
     marks = ",".join("?" * len(chunk_ids))
+    unit = "c.unit" if get_meta(db, "schema_version") == str(SCHEMA_VERSION) else "NULL"
     rows = db.execute(
         f"""
-        SELECT c.id, c.heading_path, c.text, c.page_start, c.page_end,
+        SELECT {unit} AS unit, c.id, c.heading_path, c.text, c.page_start, c.page_end,
                c.content_kinds_json, fl.source, fl.rel_path, fl.title,
                fl.origin_path, fl.origin_media_type, fl.section_id,
                fl.page_labels_json, fl.extraction_methods_json
@@ -666,6 +800,7 @@ def search(
     sources: Sequence[str] | None = None,
     limit: int | None = None,
     rerank: bool | None = None,
+    units: Sequence[int] = (),
 ) -> list[Hit]:
     limit = limit or settings.default_limit
     use_rerank = settings.rerank if rerank is None else rerank
@@ -673,26 +808,34 @@ def search(
     if not schema_ready(db):
         return []
 
+    if units and get_meta(db, "schema_version") != str(SCHEMA_VERSION):
+        raise ValueError("Unit filters require docs-mcp sync --rebuild")
+
     # With no searchable token there is nothing to match on, and embedding pure
     # punctuation just returns arbitrary nearest neighbours. Say nothing instead.
     if fts_query(query) is None:
         return []
 
-    # Three legs: exact identifier phrases, individual tokens, and semantics.
-    # The phrase leg is empty for ordinary prose queries and costs nothing then.
+    # Fuse identifier or heading phrases with individual tokens and semantics.
     phrase_expr = phrase_query(query)
-    phrase = _match(db, phrase_expr, sources, settings.candidates)
+    phrase = _match(
+        db,
+        phrase_expr or hebrew_heading_query(query),
+        sources,
+        settings.candidates,
+        units,
+    )
 
     # Cross-encoders are trained on natural-language query/passage pairs, so on a
     # bare identifier ("worker_concurrency") they score every candidate as equally
     # irrelevant and their ordering is noise. Measured on this corpus, reranking an
     # identifier query drops MRR from 0.92 to 0.79. Where an exact phrase match is
     # available it is the better evidence, so leave that ordering alone.
-    if phrase_expr is not None:
+    if phrase_expr and phrase and not reference_tokens(query):
         use_rerank = False
 
-    lexical = _lexical(db, query, sources, settings.candidates)
-    dense = _dense(db, query, sources, settings.candidates)
+    lexical = _lexical(db, query, sources, settings.candidates, units)
+    dense = _dense(db, query, sources, settings.candidates, units)
     fused = _rrf(
         [phrase, lexical, dense],
         settings.rrf_k,
@@ -744,6 +887,7 @@ def search(
             path=row["rel_path"],
             heading_path=row["heading_path"],
             title=row["title"] or row["rel_path"],
+            unit=row["unit"],
             text=row["text"],
             score=round(score, 6),
             origin_path=row["origin_path"],
@@ -789,6 +933,13 @@ def list_sources(db: sqlite3.Connection) -> list[dict]:
                FROM sources s LEFT JOIN files f ON f.source_id=s.id
                LEFT JOIN chunks c ON c.file_id=f.id GROUP BY s.id ORDER BY s.name"""
         ).fetchall()
+        units_by_source: dict[str, list[int]] = {}
+        if get_meta(db, "schema_version") == str(SCHEMA_VERSION):
+            for item in db.execute(
+                """SELECT DISTINCT f.source, c.unit FROM chunks c
+                    JOIN files f ON f.id=c.file_id WHERE c.unit IS NOT NULL ORDER BY c.unit"""
+            ):
+                units_by_source.setdefault(item["source"], []).append(item["unit"])
         out = []
         for row in rows:
             titles = [
@@ -807,6 +958,7 @@ def list_sources(db: sqlite3.Connection) -> list[dict]:
                     "indexed_at": row["indexed_at"],
                     "sample_titles": titles,
                     "description": row["description"],
+                    "units": units_by_source.get(row["source"], []),
                     "sync_status": row["sync_status"],
                     "index_status": row["index_status"],
                 }
@@ -842,39 +994,61 @@ def list_sources(db: sqlite3.Connection) -> list[dict]:
     return out
 
 
+def section_order_sql(db: sqlite3.Connection) -> str:
+    # Version 3 stored the generated page/block locator as its section ID.
+    # Keep existing indexes navigable during rolling upgrades.
+    return (
+        "fl.section_order, fl.section_id"
+        if get_meta(db, "schema_version") == str(SCHEMA_VERSION)
+        else "fl.section_id"
+    )
+
+
 def get_chunk(
     db: sqlite3.Connection, source: str, chunk_id: int, context: int = 0
 ) -> list[sqlite3.Row]:
     if not schema_ready(db):
         return []
-    row = db.execute(
-        """
+    select = """
         SELECT c.id, c.ord, c.file_id, c.heading_path, c.text,
                c.page_start, c.page_end, c.provenance_json, c.content_kinds_json,
                fl.source, fl.rel_path, fl.title, fl.origin_path,
                fl.origin_media_type, fl.section_id, fl.page_labels_json,
                fl.extraction_methods_json, fl.warnings_json
         FROM chunks c JOIN files fl ON fl.id = c.file_id
-        WHERE fl.source = ? AND c.id = ?
-        """,
-        (source, chunk_id),
+    """
+    row = db.execute(
+        select + " WHERE fl.source=? AND c.id=?", (source, chunk_id)
     ).fetchone()
     if row is None:
         return []
     if context <= 0:
         return [row]
-    return db.execute(
-        """
-        SELECT c.id, c.ord, c.file_id, c.heading_path, c.text,
-               c.page_start, c.page_end, c.provenance_json, c.content_kinds_json,
-               fl.source, fl.rel_path, fl.title, fl.origin_path,
-               fl.origin_media_type, fl.section_id, fl.page_labels_json,
-               fl.extraction_methods_json, fl.warnings_json
-        FROM chunks c JOIN files fl ON fl.id = c.file_id
-        WHERE c.file_id = ? AND c.ord BETWEEN ? AND ? ORDER BY c.ord
-        """,
-        (row["file_id"], row["ord"] - context, row["ord"] + context),
+    if row["section_id"] is None:
+        return db.execute(
+            select + " WHERE c.file_id=? AND c.ord BETWEEN ? AND ? ORDER BY c.ord",
+            (row["file_id"], row["ord"] - context, row["ord"] + context),
+        ).fetchall()
+
+    order = section_order_sql(db) + ", c.ord"
+    scope = (
+        select + " WHERE fl.source=? AND fl.origin_path=? AND fl.section_id IS NOT NULL"
+    )
+    # Select the anchor by ID but compare physical positions within the origin.
+    key = (
+        f"(SELECT {order} FROM chunks c JOIN files fl ON fl.id=c.file_id WHERE c.id=?)"
+    )
+    params = (source, row["origin_path"], chunk_id, context)
+    descending = ", ".join(term + " DESC" for term in order.split(", "))
+    before = db.execute(
+        scope + f" AND ({order}) < {key} ORDER BY {descending} LIMIT ?",
+        params,
     ).fetchall()
+    after = db.execute(
+        scope + f" AND ({order}) > {key} ORDER BY {order} LIMIT ?",
+        params,
+    ).fetchall()
+    return [*reversed(before), row, *after]
 
 
 def get_document(db: sqlite3.Connection, source: str, path: str) -> sqlite3.Row | None:

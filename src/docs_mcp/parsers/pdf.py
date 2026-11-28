@@ -75,10 +75,18 @@ def _ocr_page(path: Path, page_number: int, limits: ResourceLimits) -> str | Non
 
 def _kind(line: str) -> tuple[str, int | None]:
     stripped = line.strip()
+    # Hebrew PDF extraction sometimes leaves a named, parenthesized heading
+    # with just its closing parenthesis at the beginning of the line.
+    if re.fullmatch(r"\)[א-ת][א-ת ־-]{2,70}", stripped):
+        return "heading", 1
+    if re.match(
+        r"^(?:משפט|הגדרה|דוגמה|Theorem|Definition)\s*\d+(?:\.\d+)+", stripped, re.I
+    ):
+        return "heading", 1
     if _NUMBERED_HEADING.match(stripped) or (
         2 <= len(stripped) <= 100
-        and stripped == stripped.upper()
-        and any(ch.isalpha() for ch in stripped)
+        and stripped.isupper()
+        and not re.search(r"[א-ת]", stripped)
     ):
         return "heading", 1
     if stripped.startswith(("- ", "* ", "• ")):

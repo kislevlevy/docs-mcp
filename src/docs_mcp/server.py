@@ -1,4 +1,4 @@
-"""MCP server: four tools over the hybrid index, Streamable HTTP, stateless.
+"""MCP server: tools over the hybrid index, Streamable HTTP, stateless.
 
 Everything is served out of the SQLite index — the server never touches the docs
 tree, so there is no path-traversal surface and the container needs no docs mount.
@@ -6,11 +6,15 @@ tree, so there is no path-traversal surface and the container needs no docs moun
 
 from __future__ import annotations
 
-import sqlite3
-import threading
+import base64
 import json
+import sqlite3
+import subprocess
+import threading
+from typing import Literal
 
 import anyio.to_thread
+from mcp import types
 from mcp.server import MCPServer
 from mcp.server.caching import CacheHint
 from pydantic import BaseModel, Field
@@ -43,6 +47,16 @@ def db() -> sqlite3.Connection:
     return conn
 
 
+def _read(operation, *args, **kwargs):
+    """Keep multi-query results on one SQLite snapshot during incremental sync."""
+    conn = db()
+    conn.execute("SAVEPOINT mcp_read")
+    try:
+        return operation(conn, *args, **kwargs)
+    finally:
+        conn.execute("RELEASE mcp_read")
+
+
 EMPTY_INDEX_HINT = "The documentation index is empty. Run: docs-mcp sync"
 
 
@@ -62,6 +76,10 @@ class SourceInfo(BaseModel):
     chunks: int
     indexed_at: str | None = Field(
         default=None, description="UTC timestamp of the last index run."
+    )
+    units: list[int] = Field(
+        default_factory=list,
+        description="Known course units available for filtered search.",
     )
     sample_titles: list[str] = Field(
         default_factory=list, description="A few document titles, to convey scope."
@@ -83,12 +101,13 @@ class SearchHit(BaseModel):
     )
     source: str
     path: str = Field(
-        description="Path within the source; pass to fetch_doc for the whole document."
+        description="Pass to fetch_doc for indexed section text, or use origin_path for all sections."
     )
     heading_path: str = Field(
         description="Heading breadcrumb locating this passage in its document."
     )
     score: float
+    unit: int | None = None
     text: str
     origin_path: str | None = None
     origin_media_type: str | None = None
@@ -155,7 +174,7 @@ mcp = MCPServer(
         "Searchable third-party documentation. Call list_sources first to see which libraries are "
         "available, then search_docs with one source and a natural-language question. Search is "
         "hybrid: exact identifiers like prefetch_count work as well as prose. "
-        "Use fetch_chunk to widen context around a hit and fetch_doc to read a whole page."
+        "Use fetch_chunk for nearby passages, fetch_doc for indexed text, and fetch_page to inspect PDF formulas."
     ),
     # Content changes only when the indexer runs, so let clients cache aggressively.
     cache_hints={
@@ -174,7 +193,7 @@ async def list_sources() -> SourceList:
 
     Call this first. Each entry's `source` is the filter value for search_docs.
     """
-    rows = await anyio.to_thread.run_sync(lambda: store.list_sources(db()))
+    rows = await anyio.to_thread.run_sync(lambda: _read(store.list_sources))
     if not rows:
         raise ValueError(EMPTY_INDEX_HINT)
     sources = [SourceInfo(**row) for row in rows]
@@ -190,13 +209,21 @@ async def search_docs(
     query: str,
     source: str,
     limit: int = settings.default_limit,
+    units: list[int] | None = None,
 ) -> SearchResults:
     """Search the documentation and return the most relevant passages.
 
     Combines keyword and semantic matching, so both natural-language questions
     ("how do I retry a failed task") and exact identifiers ("acks_late",
     "x-death") work. Search is deliberately scoped to exactly one source.
+    Pass units to restrict every result to passages with known unit membership.
     """
+    if units is not None and (
+        not units or len(units) > 100 or any(u < 1 or u > 2147483647 for u in units)
+    ):
+        raise ValueError(
+            "units must contain 1 to 100 positive course unit numbers (up to 2147483647)"
+        )
     limit = max(1, min(limit, 50))
     ready, available = await anyio.to_thread.run_sync(
         lambda: (_indexed(), store.known_sources(db()))
@@ -213,7 +240,9 @@ async def search_docs(
     if not query.strip():
         return SearchResults(query=query, hits=[])
     hits = await anyio.to_thread.run_sync(
-        lambda: store.search(db(), query, sources=[source], limit=limit)
+        lambda: _read(
+            store.search, query, sources=[source], limit=limit, units=units or ()
+        )
     )
     return SearchResults(
         query=query,
@@ -224,6 +253,7 @@ async def search_docs(
                 path=h.path,
                 heading_path=h.heading_path,
                 score=h.score,
+                unit=h.unit,
                 text=h.text,
                 origin_path=h.origin_path,
                 origin_media_type=h.origin_media_type,
@@ -247,7 +277,7 @@ async def fetch_chunk(source: str, chunk_id: int, context: int = 1) -> ChunkResu
     """
     context = max(0, min(context, 5))
     rows = await anyio.to_thread.run_sync(
-        lambda: store.get_chunk(db(), source, chunk_id, context)
+        lambda: _read(store.get_chunk, source, chunk_id, context)
     )
     if not rows:
         raise ValueError(f"No such chunk_id in source {source!r}: {chunk_id}")
@@ -277,7 +307,7 @@ async def fetch_chunk(source: str, chunk_id: int, context: int = 1) -> ChunkResu
 async def fetch_doc(
     source: str, path: str, offset: int = 0, max_chars: int = 40_000
 ) -> DocResult:
-    """Read a whole documentation page, using `source` and `path` from a search hit.
+    """Read indexed text by hit path (one section) or origin_path (all sections).
 
     Long pages are paginated: when `next_offset` is not null, call again with it
     to continue.
@@ -285,16 +315,50 @@ async def fetch_doc(
     max_chars = max(1_000, min(max_chars, 200_000))
     offset = max(0, offset)
 
-    def load() -> tuple[sqlite3.Row, str]:
-        row = store.get_document(db(), source, path)
+    def load(conn):
+        row = store.get_document(conn, source, path)
+        if row is None and store.schema_ready(conn):
+            order = store.section_order_sql(conn)
+            parts = conn.execute(
+                f"SELECT * FROM files fl WHERE source=? AND origin_path=? ORDER BY {order}",
+                (source, path),
+            ).fetchall()
+            if parts:
+                metadata = dict(parts[0])
+                metadata.update(
+                    title=path, section_id=None, page_end=parts[-1]["page_end"]
+                )
+                for key in (
+                    "page_labels_json",
+                    "extraction_methods_json",
+                    "warnings_json",
+                ):
+                    values = (v for part in parts for v in json.loads(part[key]))
+                    metadata[key] = json.dumps(list(dict.fromkeys(values)))
+                passages = conn.execute(
+                    f"""SELECT c.text FROM chunks c JOIN files fl ON fl.id=c.file_id
+                        WHERE fl.source=? AND fl.origin_path=? ORDER BY {order}, c.ord""",
+                    (source, path),
+                )
+                # Keep at most one requested window in memory even for textbooks.
+                position = 0
+                pieces = []
+                for index, passage in enumerate(passages):
+                    part = ("\n\n" if index else "") + passage["text"]
+                    start = max(offset - position, 0)
+                    stop = min(offset + max_chars - position, len(part))
+                    if start < stop:
+                        pieces.append(part[start:stop])
+                    position += len(part)
+                return metadata, "".join(pieces), position
         if row is None:
             raise ValueError(
                 f"No such document: {source}/{path} (use search_docs to find valid paths)"
             )
-        return row, store.document_text(db(), int(row["id"]))
+        text = store.document_text(conn, int(row["id"]))
+        return row, text[offset : offset + max_chars], len(text)
 
-    row, text = await anyio.to_thread.run_sync(load)
-    window = text[offset : offset + max_chars]
+    row, window, total = await anyio.to_thread.run_sync(_read, load)
     end = offset + len(window)
     return DocResult(
         source=source,
@@ -302,7 +366,7 @@ async def fetch_doc(
         title=row["title"] or path,
         text=window,
         offset=offset,
-        total_chars=len(text),
+        total_chars=total,
         origin_path=row["origin_path"],
         origin_media_type=row["origin_media_type"],
         section_id=row["section_id"],
@@ -311,8 +375,64 @@ async def fetch_doc(
         page_labels=json.loads(row["page_labels_json"]),
         extraction_methods=json.loads(row["extraction_methods_json"]),
         warnings=json.loads(row["warnings_json"]),
-        next_offset=end if end < len(text) else None,
+        next_offset=end if end < total else None,
     )
+
+
+@mcp.tool()
+async def fetch_page(
+    source: str, origin_path: str, page: int, format: Literal["image", "text"] = "image"
+) -> types.CallToolResult:
+    """Read a 1-based physical PDF page by origin_path. Use image to verify formulas, or text for native page text."""
+
+    def render():
+        conn = db()
+        if not store._table_exists(conn, "pdf_originals"):
+            raise ValueError(
+                "Page images require an index built with docs-mcp sync --rebuild"
+            )
+        row = conn.execute(
+            """SELECT p.data FROM pdf_originals p JOIN sources s ON s.id=p.source_id
+               WHERE s.name=? AND p.origin_path=? AND ? BETWEEN 1 AND p.page_count""",
+            (source, origin_path, page),
+        ).fetchone()
+        if row is None:
+            raise ValueError("No such indexed PDF or physical page in this source")
+        pages = ["-f", str(page), "-l", str(page)]
+        if format == "text":
+            command = ["pdftotext", *pages, "-layout", "-enc", "UTF-8", "-", "-"]
+        else:
+            command = ["pdftoppm", *pages, "-singlefile", "-scale-to", "2000", "-png", "-"]
+        try:
+            result = subprocess.run(
+                command,
+                input=row["data"],
+                capture_output=True,
+                check=True,
+                timeout=30,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise ValueError(
+                "Page rendering failed. Check the Poppler installation and PDF."
+            ) from exc
+        if format == "text":
+            text = result.stdout.decode("utf-8").strip()
+            if not text:
+                raise ValueError("Page has no native text. Use fetch_page with format='image'.")
+            return types.CallToolResult(content=[types.TextContent(type="text", text=text)])
+        if not result.stdout.startswith(b"\x89PNG\r\n\x1a\n"):
+            raise ValueError("Page renderer returned an empty or invalid image")
+        return types.CallToolResult(
+            content=[
+                types.ImageContent(
+                    type="image",
+                    mime_type="image/png",
+                    data=base64.b64encode(result.stdout).decode("ascii"),
+                )
+            ]
+        )
+
+    return await anyio.to_thread.run_sync(render)
 
 
 @mcp.resource("docs://{source}/{+path}", mime_type="text/markdown")
