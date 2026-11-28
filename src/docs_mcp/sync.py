@@ -5,8 +5,11 @@ from __future__ import annotations
 import fcntl
 import os
 import shutil
+import sqlite3
+import tempfile
+import time
 import subprocess
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -526,7 +529,7 @@ def _run_rebuild(config: SourceConfig, *, quiet: bool) -> SyncResult:
                 (files, chunks, spec.name),
             )
             candidate.commit()
-            progress(100, "ready")
+            progress(100, "prepared for publication")
             revision = (
                 f" to commit {snapshot.revision[:8]}" if snapshot.revision else ""
             )
@@ -543,7 +546,6 @@ def _run_rebuild(config: SourceConfig, *, quiet: bool) -> SyncResult:
                 )
             )
         if published:
-            store.validate_database(candidate)
             candidate.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             candidate.execute("PRAGMA journal_mode=DELETE")
     except Exception:
@@ -560,48 +562,105 @@ def _run_rebuild(config: SourceConfig, *, quiet: bool) -> SyncResult:
                 artifact.unlink()
         return SyncResult(tuple(results), True)
 
-    backup = db_path.with_name(db_path.name + ".previous")
-    if backup.exists():
-        backup.unlink()
-    if db_path.exists():
-        # A database file must never be replaced while a WAL belonging to the old
-        # inode is still named index.db-wal. Make the old database standalone first.
-        active = store.connect(db_path)
-        active.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        active.execute("PRAGMA journal_mode=DELETE")
-        active.close()
-        os.replace(db_path, backup)
-    try:
-        os.replace(next_path, db_path)
-    except Exception:
-        if backup.exists():
-            os.replace(backup, db_path)
-        raise
-    published_db = None
-    try:
-        published_db = store.connect(db_path, read_only=True)
-        store.validate_database(published_db)
-    except Exception:
-        if db_path.exists():
-            db_path.unlink()
-        if backup.exists():
-            os.replace(backup, db_path)
-        raise
-    finally:
-        if published_db is not None:
-            published_db.close()
+    _publish_prepared(config, db_path)
     return SyncResult(tuple(results), False)
+
+
+def _copy_database(source, destination):
+    # SQLite retries a busy backup destination indefinitely by default.
+    last_progress = time.monotonic()
+
+    def progress(status, remaining, total):
+        nonlocal last_progress
+        if status in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            if time.monotonic() - last_progress >= 10:
+                raise RuntimeError("Another writer is holding the index open")
+        else:
+            last_progress = time.monotonic()
+
+    source.backup(destination, pages=1024, progress=progress, sleep=0.1)
+
+
+def _publish_prepared(config: SourceConfig, db_path: Path) -> SyncResult:
+    """Publish a finished rebuild under the sync lock, including legacy .next files."""
+    candidate_path = db_path.with_name(db_path.name + ".next")
+    if not candidate_path.is_file():
+        raise ValueError(f"No prepared index at {candidate_path}. Run sync --rebuild.")
+    replacing = db_path.exists()
+    with closing(store.connect(candidate_path, read_only=True)) as candidate:
+        if candidate.execute("PRAGMA journal_mode").fetchone()[0] != "delete":
+            raise ValueError(
+                "Candidate has not finished rebuild finalization. Run sync --rebuild."
+            )
+        store.validate_database(candidate)
+        rows = store.source_rows(candidate)
+        indexed = {
+            r["name"]: r["indexed_config_hash"]
+            for r in rows
+            if r["index_status"] == "ready" and r["sync_status"] == "success"
+        }
+        expected = {spec.name: source_hash(spec) for spec in config.sources}
+        if indexed != expected or len(rows) != len(expected):
+            raise ValueError(
+                "Prepared index does not match all configured sources. Run sync --rebuild."
+            )
+        if replacing:
+            try:
+                with closing(store.connect(db_path)) as active:
+                    # Back up committed WAL content as well as the main file.
+                    # Stage separately so a failed copy preserves the previous backup.
+                    with tempfile.TemporaryDirectory(dir=db_path.parent) as tmp:
+                        staged = Path(tmp) / "previous"
+                        with closing(sqlite3.connect(staged)) as previous:
+                            _copy_database(active, previous)
+                            previous.execute("PRAGMA journal_mode=DELETE")
+                        os.replace(
+                            staged, db_path.with_name(db_path.name + ".previous")
+                        )
+                    # One SQLite destination transaction. Existing WAL readers can
+                    # finish on the old snapshot and see the new index on their next read.
+                    _copy_database(candidate, active)
+            except (sqlite3.Error, OSError, RuntimeError) as exc:
+                raise RuntimeError(
+                    f"Index publication failed: {exc}. Candidate retained at {candidate_path}. "
+                    "Retry with docs-mcp sync --publish-prepared."
+                ) from exc
+    if replacing:
+        candidate_path.unlink()
+    else:
+        os.replace(candidate_path, db_path)
+    return SyncResult(
+        tuple(
+            SourceResult(
+                r["name"],
+                "success",
+                "ready",
+                "published prepared index",
+                r["indexed_files"],
+                r["indexed_chunks"],
+            )
+            for r in rows
+        )
+    )
 
 
 def sync(
     *,
     source: str | None = None,
     rebuild: bool = False,
+    publish_prepared: bool = False,
     dry_run: bool = False,
     quiet: bool = False,
 ) -> SyncResult:
     config = load()
     assert config is not None
+    if publish_prepared:
+        if source or dry_run or rebuild:
+            raise ValueError(
+                "--publish-prepared must be used without --source, --dry-run or --rebuild"
+            )
+        with _lock(settings.state_dir):
+            return _publish_prepared(config, settings.db_path.expanduser().resolve())
     if source and source not in {spec.name for spec in config.sources}:
         raise ValueError(
             f"Unknown source {source!r}; configured sources: {', '.join(spec.name for spec in config.sources) or '(none)'}"

@@ -88,6 +88,11 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("serve", help="run the MCP server (Streamable HTTP)")
 
     sync = sub.add_parser("sync", help="reconcile sources.toml and update the index")
+    sync.add_argument(
+        "--publish-prepared",
+        action="store_true",
+        help="publish a completed rebuild retained after a publication failure",
+    )
     sync.add_argument("--source", help="limit synchronization to one configured source")
     sync.add_argument(
         "--rebuild", action="store_true", help="re-embed all configured sources"
@@ -141,6 +146,7 @@ def main(argv: list[str] | None = None) -> int:
             result = run_sync(
                 source=args.source,
                 rebuild=args.rebuild,
+                publish_prepared=args.publish_prepared,
                 dry_run=args.dry_run,
                 quiet=args.quiet,
             )

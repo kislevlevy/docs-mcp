@@ -20,6 +20,14 @@ docker compose down                                         # stop
 curl localhost:8765/health                                  # {"status":"ok"} | {"status":"empty-index"}
 ```
 
+If a rebuild reached 100% and failed at `PRAGMA journal_mode=DELETE` on the active
+database, the completed candidate is usually still at `/data/index.db.next`.
+Another rebuild discards that candidate. With the updated indexer image, run
+`docker compose run --rm indexer sync --publish-prepared` to validate its
+integrity and configured sources, then publish it while the server serves reads.
+Publication keeps the previous index at `/data/index.db.previous`. Allow room on
+the index volume for this backup and for the active database's WAL during the copy.
+
 ## Configure and sync sources
 
 Copy [sources.toml.example](sources.toml.example) to

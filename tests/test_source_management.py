@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -246,3 +247,78 @@ def test_dry_run_rebuild_and_invalid_scope_do_not_create_state(tmp_path, monkeyp
     with pytest.raises(ValueError, match="database-wide"):
         sync(source="git-source", rebuild=True, quiet=True)
     assert not state.exists()
+
+
+def test_publish_prepared_with_active_wal_reader(tmp_path, monkeypatch):
+    from docs_mcp.sources import source_hash
+
+    path = tmp_path / "index.db"
+    candidate = tmp_path / "index.db.next"
+    spec = SourceSpec("course", "local", str(tmp_path / "docs"))
+    config = SourceConfig(1, (spec,), tmp_path / "sources.toml", "hash")
+    monkeypatch.setattr("docs_mcp.sync.load", lambda: config)
+    monkeypatch.setattr(
+        "docs_mcp.sync.settings",
+        SimpleNamespace(db_path=path, state_dir=tmp_path / "state"),
+    )
+
+    def build(target, version, dim):
+        db = store.connect(target)
+        store.create_schema(db, dim)
+        sid = _source(db, "course")
+        store.upsert_file(
+            db,
+            source="course",
+            source_id=sid,
+            rel_path="manual.md",
+            sha256=version,
+            title="Manual",
+            size=30,
+            chunks=[_chunk(version)],
+            vectors=[np.ones(dim, dtype=np.float32)],
+        )
+        db.execute(
+            "UPDATE sources SET indexed_files=1,indexed_chunks=1 WHERE id=?", (sid,)
+        )
+        store.mark_source_attempt(
+            db,
+            "course",
+            status="success",
+            index_status="ready",
+            config_hash=source_hash(spec),
+            revision=version,
+        )
+        db.commit()
+        return db
+
+    active = build(path, "old", 2)
+    reader = store.connect(path, read_only=True)
+    reader.execute("BEGIN")
+
+    def revision(db):
+        return store.source_rows(db)[0]["indexed_revision"]
+
+    assert revision(reader) == "old"
+    assert (
+        reader.execute("SELECT vec_length(embedding) FROM chunks_vec").fetchone()[0]
+        == 2
+    )
+    prepared = build(candidate, "new", 3)
+    prepared.execute("PRAGMA journal_mode=DELETE")
+    prepared.close()
+    assert sync(publish_prepared=True).exit_code == 0
+    assert revision(reader) == "old"
+    reader.commit()
+    assert revision(reader) == "new"
+    assert (
+        reader.execute("SELECT vec_length(embedding) FROM chunks_vec").fetchone()[0]
+        == 3
+    )
+    assert active.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+    with closing(
+        store.connect(tmp_path / "index.db.previous", read_only=True)
+    ) as backup:
+        assert revision(backup) == "old"
+    assert not candidate.exists()
+    active.close()
+    reader.close()
